@@ -1,190 +1,56 @@
-import { asLocator } from "./playwright/locatorGenerators";
-import { escapeForTextSelector, escapeForAttributeSelector } from "./playwright/stringUtils";
+import { asLocator } from "./playwright/isomorphic/locatorGenerators";
+import {
+  getByAltTextSelector,
+  getByLabelSelector,
+  getByPlaceholderSelector,
+  getByRoleSelector,
+  getByTestIdSelector,
+  getByTextSelector,
+  getByTitleSelector,
+} from "./playwright/isomorphic/locatorUtils";
+import { normalizeWhiteSpace } from "./playwright/isomorphic/stringUtils";
+import { getInjectedScript } from "./playwright/injectedEngine";
+import { beginDOMCaches, endDOMCaches } from "./playwright/injected/domUtils";
+import {
+  beginAriaCaches,
+  endAriaCaches,
+  getAriaRole,
+  getElementAccessibleNameText,
+} from "./playwright/injected/roleUtils";
+import {
+  elementText,
+  getElementLabels,
+  type ElementText,
+} from "./playwright/injected/selectorUtils";
 
-function getByTextMatches(doc: Document, val: string, exact: boolean): HTMLElement[] {
-  const all = Array.from(doc.getElementsByTagName("*")) as HTMLElement[];
-  return all.filter((el) => {
-    const text = el.textContent?.replace(/\s+/g, " ").trim() || "";
-    const matches = exact ? text === val : text.toLowerCase().includes(val.toLowerCase());
-    if (!matches) return false;
+export type PlaywrightLocatorRow = [number, string, string, string, string, string];
 
-    // Innermost matching element constraint:
-    // Exclude parent elements where child elements also match the text
-    return !Array.from(el.children).some((child) => {
-      const childText = child.textContent?.replace(/\s+/g, " ").trim() || "";
-      return exact ? childText === val : childText.toLowerCase().includes(val.toLowerCase());
-    });
-  });
-}
+const NON_TESTID_PRIORITY_KEYS = new Set([
+  "id",
+  "class",
+  "name",
+  "contains",
+  "xpath",
+  "role",
+  "label",
+  "placeholder",
+  "alt",
+  "title",
+  "playwright",
+]);
 
-// Helper to determine the Playwright ARIA role
-export const getPlaywrightRole = (
-  tag: string,
-  type?: string,
-  explicitRole?: string | null,
-): string | null => {
-  if (explicitRole) {
-    const r = explicitRole.toLowerCase().trim();
-    if (r) return r;
-  }
-  const t = tag.toLowerCase();
-  if (t === "button") return "button";
-  if (t === "a") return "link";
-  if (t === "h1" || t === "h2" || t === "h3" || t === "h4" || t === "h5" || t === "h6")
-    return "heading";
-  if (t === "input") {
-    const typeLower = type?.toLowerCase();
-    if (typeLower === "checkbox") return "checkbox";
-    if (typeLower === "radio") return "radio";
-    if (typeLower === "button" || typeLower === "submit" || typeLower === "reset") return "button";
-    if (typeLower === "search") return "searchbox";
-    if (typeLower === "number") return "spinbutton";
-    if (typeLower === "range") return "slider";
-    return "textbox";
-  }
-  if (t === "textarea") return "textbox";
-  if (t === "select") return "combobox";
+const DEFAULT_TEST_ID_ATTRS = ["data-testid", "data-test-id", "data-test", "testid"];
 
-  // Implicit HTML5 ARIA Roles
-  if (t === "nav") return "navigation";
-  if (t === "aside") return "complementary";
-  if (t === "main") return "main";
-  if (t === "header") return "banner";
-  if (t === "footer") return "contentinfo";
-  if (t === "dialog") return "dialog";
-  if (t === "form") return "form";
-  if (t === "article") return "article";
-  if (t === "section") return "region";
-  if (t === "ul" || t === "ol") return "list";
-  if (t === "li") return "listitem";
-  if (t === "table") return "table";
-  if (t === "thead" || t === "tbody" || t === "tfoot") return "rowgroup";
-  if (t === "tr") return "row";
-  if (t === "th") return "columnheader";
-  if (t === "td") return "cell";
-  if (t === "option") return "option";
-  if (t === "fieldset") return "group";
-
-  return null;
-};
-
-// Helper to get accessible name for role selector
-export const getAccessibleName = (el: HTMLElement): string => {
-  let name = "";
-  if (el.getAttribute("aria-label")) {
-    name = el.getAttribute("aria-label") || "";
-  } else if (el.getAttribute("aria-labelledby")) {
-    const labelledby = el.getAttribute("aria-labelledby") || "";
-    const ids = labelledby.trim().split(/\s+/);
-    const parts = [];
-    for (const id of ids) {
-      if (id) {
-        try {
-          const labelEl = el.ownerDocument.getElementById(id);
-          if (labelEl && labelEl.textContent) {
-            parts.push(labelEl.textContent.trim());
-          }
-        } catch (e) {}
-      }
-    }
-    if (parts.length > 0) {
-      name = parts.join(" ");
-    }
-  }
-
-  if (!name && el.id) {
-    try {
-      const label = el.ownerDocument.querySelector(`label[for="${CSS.escape(el.id)}"]`);
-      if (label) name = label.textContent || "";
-    } catch (e) {}
-  }
-  if (!name) {
-    const preceding = el.previousElementSibling;
-    if (preceding && preceding.tagName === "LABEL") {
-      name = preceding.textContent || "";
-    } else {
-      const closestLabel = el.closest("label");
-      if (closestLabel) {
-        name = closestLabel.textContent || "";
-      }
-    }
-  }
-  if (!name && el.getAttribute("title")) {
-    name = el.getAttribute("title") || "";
-  }
-  if (!name && el.getAttribute("placeholder")) {
-    name = el.getAttribute("placeholder") || "";
-  }
-  if (!name && el.getAttribute("alt")) {
-    name = el.getAttribute("alt") || "";
-  }
-  if (!name && el.tagName.toLowerCase() === "input") {
-    const type = el.getAttribute("type")?.toLowerCase();
-    if (type === "button" || type === "submit" || type === "reset") {
-      name = el.getAttribute("value") || "";
-    }
-  }
-  if (!name) {
-    name = el.textContent || "";
-  }
-  return name.trim().replace(/\s+/g, " ");
-};
-
-// Get the associated label text
-export const getElementLabelText = (el: HTMLElement): string => {
-  let labelText = "";
-  if (el.getAttribute("aria-label")) {
-    labelText = el.getAttribute("aria-label") || "";
-  } else if (el.getAttribute("aria-labelledby")) {
-    const labelledby = el.getAttribute("aria-labelledby") || "";
-    const ids = labelledby.trim().split(/\s+/);
-    const parts = [];
-    for (const id of ids) {
-      if (id) {
-        try {
-          const labelEl = el.ownerDocument.getElementById(id);
-          if (labelEl && labelEl.textContent) {
-            parts.push(labelEl.textContent.trim());
-          }
-        } catch (e) {}
-      }
-    }
-    if (parts.length > 0) {
-      labelText = parts.join(" ");
-    }
-  }
-
-  if (!labelText && el.id) {
-    try {
-      const label = el.ownerDocument.querySelector(`label[for="${CSS.escape(el.id)}"]`);
-      if (label) labelText = label.textContent || "";
-    } catch (e) {}
-  }
-  if (!labelText) {
-    const preceding = el.previousElementSibling;
-    if (preceding && preceding.tagName === "LABEL") {
-      labelText = preceding.textContent || "";
-    } else {
-      const closestLabel = el.closest("label");
-      if (closestLabel) {
-        labelText = closestLabel.textContent || "";
-      }
-    }
-  }
-  return labelText.trim().replace(/\s+/g, " ");
-};
-
-// Core locator builder
 export function buildPlaywrightLocators(
   element: HTMLElement,
   xpathData: [number, string, string][],
   cssData: [number, string, string][],
   priorityList?: string[],
-): [number, string, string, string, string, string][] {
-  const list: [number, string, string, string, string, string][] = [];
+): PlaywrightLocatorRow[] {
+  const list: PlaywrightLocatorRow[] = [];
+  const seenJsLocators = new Set<string>();
   const doc = element.ownerDocument;
-  const tag = element.tagName.toLowerCase();
-  const type = element.getAttribute("type") || undefined;
+  const injected = getInjectedScript(doc);
 
   const getPriority = (keyOrAttr: string, defaultVal: number): number => {
     if (!priorityList || priorityList.length === 0) return defaultVal;
@@ -195,314 +61,256 @@ export function buildPlaywrightLocators(
     return priorityList.length + defaultVal;
   };
 
-  const getLocators = (priority: number, label: string, selector: string) => {
+  const addLocator = (priority: number, label: string, selector: string) => {
     const jsVal = asLocator("javascript", selector);
+    if (seenJsLocators.has(jsVal)) return;
+    seenJsLocators.add(jsVal);
     const pyVal = asLocator("python", selector);
     const javaVal = asLocator("java", selector);
     const csVal = asLocator("csharp", selector);
-    return [priority, label, jsVal, pyVal, javaVal, csVal] as [
-      number,
-      string,
-      string,
-      string,
-      string,
-      string,
-    ];
+    list.push([priority, label, jsVal, pyVal, javaVal, csVal]);
   };
 
-  // 1. page.getByTestId
-  const testIdAttrs =
+  const queryMatches = (selector: string): Element[] => {
+    try {
+      const parsed = injected.parseSelector(selector);
+      return injected.querySelectorAll(parsed, doc);
+    } catch {
+      return [];
+    }
+  };
+
+  const resolveUniqueOrNth = (
+    baseSelector: string,
+    exactSelector?: string,
+  ): { selector: string; isIndexed: boolean; isExact: boolean } | null => {
+    const matches = queryMatches(baseSelector);
+    if (matches.length === 1 && matches[0] === element) {
+      return { selector: baseSelector, isIndexed: false, isExact: false };
+    }
+
+    if (exactSelector) {
+      const exactMatches = queryMatches(exactSelector);
+      if (exactMatches.length === 1 && exactMatches[0] === element) {
+        return { selector: exactSelector, isIndexed: false, isExact: true };
+      }
+      if (exactMatches.length > 1) {
+        const idx = exactMatches.indexOf(element);
+        if (idx !== -1) {
+          return { selector: `${exactSelector} >> nth=${idx}`, isIndexed: true, isExact: true };
+        }
+      }
+    }
+
+    if (matches.length > 1) {
+      const idx = matches.indexOf(element);
+      if (idx !== -1) {
+        return { selector: `${baseSelector} >> nth=${idx}`, isIndexed: true, isExact: false };
+      }
+    }
+
+    return null;
+  };
+
+  const customTestIdAttrs =
     priorityList && priorityList.length > 0
-      ? priorityList.filter(
-          (attr) =>
-            attr !== "id" &&
-            attr !== "class" &&
-            attr !== "name" &&
-            attr !== "contains" &&
-            attr !== "xpath",
-        )
-      : ["data-testid", "data-test-id", "data-test", "testid"];
-  for (const attr of testIdAttrs) {
-    const testId = element.getAttribute(attr);
-    if (testId) {
-      const escapedVal = escapeForAttributeSelector(testId, true);
-      const selector = `[${attr}=${escapedVal}]`;
-      const count = doc.querySelectorAll(selector).length;
-      const basePriority = getPriority(attr, 1);
-      if (count === 1) {
-        list.push(
-          getLocators(
-            basePriority,
-            `getByTestId ('${attr}')`,
-            `internal:testid=[data-testid=${escapedVal}]`,
-          ),
-        );
-      } else if (count > 1) {
-        const idx = Array.from(doc.querySelectorAll(selector)).indexOf(element);
-        if (idx !== -1) {
-          list.push(
-            getLocators(
-              basePriority + 0.5,
-              `getByTestId ('${attr}') [index]`,
-              `internal:testid=[data-testid=${escapedVal}] >> nth=${idx}`,
-            ),
+      ? priorityList.filter((attr) => !NON_TESTID_PRIORITY_KEYS.has(attr))
+      : [];
+  const testIdAttrs = customTestIdAttrs.length > 0 ? customTestIdAttrs : DEFAULT_TEST_ID_ATTRS;
+
+  injected._evaluator.begin();
+  beginAriaCaches();
+  beginDOMCaches();
+  try {
+    const textCache = new Map<Element | ShadowRoot, ElementText>();
+
+    // 1. page.getByTestId (via Playwright's getByTestIdSelector + InjectedScript)
+    for (const attr of testIdAttrs) {
+      const testId = element.getAttribute(attr);
+      if (testId) {
+        const baseSelector = getByTestIdSelector(attr, testId);
+        const resolved = resolveUniqueOrNth(baseSelector);
+        if (resolved) {
+          const basePriority = getPriority(attr, 1);
+          addLocator(
+            resolved.isIndexed ? basePriority + 0.5 : basePriority,
+            resolved.isIndexed ? `getByTestId ('${attr}') [index]` : `getByTestId ('${attr}')`,
+            resolved.selector,
           );
         }
+        break;
       }
-      break;
     }
-  }
 
-  // 2. page.getByRole
-  const role = getPlaywrightRole(tag, type, element.getAttribute("role"));
-  if (role) {
-    const name = getAccessibleName(element);
-
-    if (name === "") {
-      const roleElements: HTMLElement[] = [];
-      const all = doc.getElementsByTagName("*");
-      for (let i = 0; i < all.length; i++) {
-        const el = all[i] as HTMLElement;
-        const elRole = getPlaywrightRole(
-          el.tagName,
-          el.getAttribute("type") || undefined,
-          el.getAttribute("role"),
-        );
-        if (elRole === role) {
-          roleElements.push(el);
-        }
-      }
-
+    // 2. page.getByRole (via Playwright's getAriaRole + getElementAccessibleNameText + InjectedScript)
+    const role = getAriaRole(element);
+    if (role) {
+      const name = getElementAccessibleNameText(element, false);
       const basePriority = getPriority("role", 2);
-      if (roleElements.length === 1 && roleElements[0] === element) {
-        list.push(getLocators(basePriority, `getByRole ('${role}')`, `internal:role=${role}`));
-      } else if (roleElements.length > 1) {
-        const idx = roleElements.indexOf(element);
-        if (idx !== -1) {
-          list.push(
-            getLocators(
-              basePriority + 0.5,
-              `getByRole ('${role}') [index]`,
-              `internal:role=${role} >> nth=${idx}`,
-            ),
+      if (!name) {
+        const resolved = resolveUniqueOrNth(getByRoleSelector(role));
+        if (resolved) {
+          addLocator(
+            resolved.isIndexed ? basePriority + 0.5 : basePriority,
+            resolved.isIndexed ? `getByRole ('${role}') [index]` : `getByRole ('${role}')`,
+            resolved.selector,
           );
         }
-      }
-    } else {
-      // Find matching elements for substring and exact name matches
-      const substringRoleElements: HTMLElement[] = [];
-      const exactRoleElements: HTMLElement[] = [];
-
-      const all = doc.getElementsByTagName("*");
-      for (let i = 0; i < all.length; i++) {
-        const el = all[i] as HTMLElement;
-        const elRole = getPlaywrightRole(
-          el.tagName,
-          el.getAttribute("type") || undefined,
-          el.getAttribute("role"),
+      } else {
+        const resolved = resolveUniqueOrNth(
+          getByRoleSelector(role, { name, exact: false }),
+          getByRoleSelector(role, { name, exact: true }),
         );
-        if (elRole === role) {
-          const elName = getAccessibleName(el);
-          if (elName.toLowerCase().includes(name.toLowerCase())) {
-            substringRoleElements.push(el);
-          }
-          if (elName === name) {
-            exactRoleElements.push(el);
-          }
-        }
-      }
-
-      const basePriority = getPriority("role", 2);
-      if (substringRoleElements.length === 1 && substringRoleElements[0] === element) {
-        const escapedName = escapeForAttributeSelector(name, false);
-        list.push(
-          getLocators(
-            basePriority,
-            `getByRole ('${role}')`,
-            `internal:role=${role}[name=${escapedName}]`,
-          ),
-        );
-      } else if (exactRoleElements.length === 1 && exactRoleElements[0] === element) {
-        const escapedName = escapeForAttributeSelector(name, true);
-        list.push(
-          getLocators(
-            basePriority,
-            `getByRole ('${role}') [exact]`,
-            `internal:role=${role}[name=${escapedName}]`,
-          ),
-        );
-      } else if (exactRoleElements.length > 1) {
-        const idx = exactRoleElements.indexOf(element);
-        if (idx !== -1) {
-          const escapedName = escapeForAttributeSelector(name, true);
-          list.push(
-            getLocators(
-              basePriority + 0.5,
-              `getByRole ('${role}') [exact index]`,
-              `internal:role=${role}[name=${escapedName}] >> nth=${idx}`,
-            ),
+        if (resolved) {
+          const suffix = resolved.isExact
+            ? resolved.isIndexed
+              ? " [exact index]"
+              : " [exact]"
+            : resolved.isIndexed
+              ? " [index]"
+              : "";
+          addLocator(
+            resolved.isIndexed ? basePriority + 0.5 : basePriority,
+            `getByRole ('${role}')${suffix}`,
+            resolved.selector,
           );
         }
       }
     }
-  }
 
-  // 3. page.getByLabel
-  const labelText = getElementLabelText(element);
-  if (labelText) {
-    let count = 0;
-    const sameLabelElements: HTMLElement[] = [];
-    const all = doc.getElementsByTagName("*");
-    for (let i = 0; i < all.length; i++) {
-      const el = all[i] as HTMLElement;
-      const elLabel = getElementLabelText(el);
-      if (
-        elLabel === labelText &&
-        (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT")
-      ) {
-        sameLabelElements.push(el);
-        count++;
-      }
-    }
-
-    const basePriority = getPriority("label", 3);
-    const escapedLabel = escapeForTextSelector(labelText, true);
-    if (count === 1) {
-      list.push(getLocators(basePriority, "getByLabel", `internal:label=${escapedLabel}`));
-    } else if (count > 1) {
-      const idx = sameLabelElements.indexOf(element);
-      if (idx !== -1) {
-        list.push(
-          getLocators(
-            basePriority + 0.5,
-            "getByLabel [index]",
-            `internal:label=${escapedLabel} >> nth=${idx}`,
-          ),
+    // 3. page.getByLabel (via Playwright's getElementLabels + getByLabelSelector + InjectedScript)
+    const labels = getElementLabels(textCache, element);
+    if (labels.length > 0) {
+      const labelText = normalizeWhiteSpace(labels[0].full);
+      if (labelText) {
+        const basePriority = getPriority("label", 3);
+        const resolved = resolveUniqueOrNth(
+          getByLabelSelector(labelText, { exact: false }),
+          getByLabelSelector(labelText, { exact: true }),
         );
+        if (resolved) {
+          const suffix = resolved.isExact
+            ? resolved.isIndexed
+              ? " [exact index]"
+              : " [exact]"
+            : resolved.isIndexed
+              ? " [index]"
+              : "";
+          addLocator(
+            resolved.isIndexed ? basePriority + 0.5 : basePriority,
+            `getByLabel${suffix}`,
+            resolved.selector,
+          );
+        }
       }
     }
-  }
 
-  // 4. page.getByPlaceholder
-  const placeholder = element.getAttribute("placeholder");
-  if (placeholder) {
-    const escaped = placeholder.replace(/"/g, '\\"');
-    const selector = `[placeholder="${escaped}"]`;
-    const count = doc.querySelectorAll(selector).length;
-    const escapedPlaceholder = escapeForAttributeSelector(placeholder, false);
-    const basePriority = getPriority("placeholder", 4);
-    if (count === 1) {
-      list.push(
-        getLocators(
-          basePriority,
-          "getByPlaceholder",
-          `internal:attr=[placeholder=${escapedPlaceholder}]`,
-        ),
+    // 4. page.getByPlaceholder (via Playwright's getByPlaceholderSelector + InjectedScript)
+    const placeholder = element.getAttribute("placeholder");
+    if (placeholder) {
+      const basePriority = getPriority("placeholder", 4);
+      const resolved = resolveUniqueOrNth(
+        getByPlaceholderSelector(placeholder, { exact: false }),
+        getByPlaceholderSelector(placeholder, { exact: true }),
       );
-    } else if (count > 1) {
-      const idx = Array.from(doc.querySelectorAll(selector)).indexOf(element);
-      if (idx !== -1) {
-        list.push(
-          getLocators(
-            basePriority + 0.5,
-            "getByPlaceholder [index]",
-            `internal:attr=[placeholder=${escapedPlaceholder}] >> nth=${idx}`,
-          ),
+      if (resolved) {
+        addLocator(
+          resolved.isIndexed ? basePriority + 0.5 : basePriority,
+          resolved.isIndexed ? "getByPlaceholder [index]" : "getByPlaceholder",
+          resolved.selector,
         );
       }
     }
-  }
 
-  // 5. page.getByText
-  const text = element.textContent?.replace(/\s+/g, " ").trim() || "";
-  if (text && text.length >= 1 && text.length < 80) {
-    const substringMatches = getByTextMatches(doc, text, false);
-    const exactMatches = getByTextMatches(doc, text, true);
-    const basePriority = getPriority("contains", 5);
-
-    if (substringMatches.length === 1 && substringMatches[0] === element) {
-      const escapedText = escapeForTextSelector(text, false);
-      list.push(getLocators(basePriority, "getByText", `internal:text=${escapedText}`));
-    } else if (exactMatches.length === 1 && exactMatches[0] === element) {
-      const escapedText = escapeForTextSelector(text, true);
-      list.push(getLocators(basePriority, "getByText [exact]", `internal:text=${escapedText}`));
-    } else if (exactMatches.length > 1) {
-      const idx = exactMatches.indexOf(element);
-      if (idx !== -1) {
-        const escapedText = escapeForTextSelector(text, true);
-        list.push(
-          getLocators(
-            basePriority + 0.5,
-            "getByText [exact index]",
-            `internal:text=${escapedText} >> nth=${idx}`,
-          ),
+    // 5. page.getByText (via Playwright's elementText + getByTextSelector + InjectedScript)
+    const text = normalizeWhiteSpace(elementText(textCache, element).full);
+    if (text && text.length >= 1 && text.length < 80) {
+      const basePriority = getPriority("contains", 5);
+      const resolved = resolveUniqueOrNth(
+        getByTextSelector(text, { exact: false }),
+        getByTextSelector(text, { exact: true }),
+      );
+      if (resolved) {
+        const suffix = resolved.isExact
+          ? resolved.isIndexed
+            ? " [exact index]"
+            : " [exact]"
+          : resolved.isIndexed
+            ? " [index]"
+            : "";
+        addLocator(
+          resolved.isIndexed ? basePriority + 0.5 : basePriority,
+          `getByText${suffix}`,
+          resolved.selector,
         );
       }
     }
-  }
 
-  // 6. page.getByAltText
-  const alt = element.getAttribute("alt");
-  if (alt) {
-    const escaped = alt.replace(/"/g, '\\"');
-    const selector = `[alt="${escaped}"]`;
-    const count = doc.querySelectorAll(selector).length;
-    const escapedAlt = escapeForAttributeSelector(alt, false);
-    const basePriority = getPriority("alt", 6);
-    if (count === 1) {
-      list.push(getLocators(basePriority, "getByAltText", `internal:attr=[alt=${escapedAlt}]`));
-    } else if (count > 1) {
-      const idx = Array.from(doc.querySelectorAll(selector)).indexOf(element);
-      if (idx !== -1) {
-        list.push(
-          getLocators(
-            basePriority + 0.5,
-            "getByAltText [index]",
-            `internal:attr=[alt=${escapedAlt}] >> nth=${idx}`,
-          ),
+    // 6. page.getByAltText (via Playwright's getByAltTextSelector + InjectedScript)
+    const alt = element.getAttribute("alt");
+    if (alt) {
+      const basePriority = getPriority("alt", 6);
+      const resolved = resolveUniqueOrNth(
+        getByAltTextSelector(alt, { exact: false }),
+        getByAltTextSelector(alt, { exact: true }),
+      );
+      if (resolved) {
+        addLocator(
+          resolved.isIndexed ? basePriority + 0.5 : basePriority,
+          resolved.isIndexed ? "getByAltText [index]" : "getByAltText",
+          resolved.selector,
         );
       }
     }
-  }
 
-  // 7. page.getByTitle
-  const title = element.getAttribute("title");
-  if (title) {
-    const escaped = title.replace(/"/g, '\\"');
-    const selector = `[title="${escaped}"]`;
-    const count = doc.querySelectorAll(selector).length;
-    const escapedTitle = escapeForAttributeSelector(title, false);
-    const basePriority = getPriority("title", 7);
-    if (count === 1) {
-      list.push(getLocators(basePriority, "getByTitle", `internal:attr=[title=${escapedTitle}]`));
-    } else if (count > 1) {
-      const idx = Array.from(doc.querySelectorAll(selector)).indexOf(element);
-      if (idx !== -1) {
-        list.push(
-          getLocators(
-            basePriority + 0.5,
-            "getByTitle [index]",
-            `internal:attr=[title=${escapedTitle}] >> nth=${idx}`,
-          ),
+    // 7. page.getByTitle (via Playwright's getByTitleSelector + InjectedScript)
+    const title = element.getAttribute("title");
+    if (title) {
+      const basePriority = getPriority("title", 7);
+      const resolved = resolveUniqueOrNth(
+        getByTitleSelector(title, { exact: false }),
+        getByTitleSelector(title, { exact: true }),
+      );
+      if (resolved) {
+        addLocator(
+          resolved.isIndexed ? basePriority + 0.5 : basePriority,
+          resolved.isIndexed ? "getByTitle [index]" : "getByTitle",
+          resolved.selector,
         );
       }
     }
+
+    // 8. Playwright native generateSelector (captures chained/smart locators if distinct)
+    try {
+      const generated = injected.generateSelector(element, {
+        testIdAttributeName: testIdAttrs.join(","),
+      });
+      if (generated.selector) {
+        addLocator(getPriority("playwright", 7.5), "Playwright (Auto)", generated.selector);
+      }
+    } catch {
+      // Ignore if generateSelector cannot produce a selector for a detached/unsupported node
+    }
+  } finally {
+    endDOMCaches();
+    endAriaCaches();
+    injected._evaluator.end();
   }
 
-  // 8. Fallback locator ID, CSS and XPath
+  // 9. Fallback locator ID, CSS and XPath
   const id = element.getAttribute("id");
   if (id) {
-    list.push(getLocators(getPriority("id", 8), "locator (ID)", `#${id}`));
+    addLocator(getPriority("id", 8), "locator (ID)", `#${CSS.escape(id)}`);
   }
 
   if (cssData && cssData.length > 0) {
     const cssVal = cssData[0][2];
-    list.push(getLocators(getPriority("xpath", 9), "locator (CSS)", `css=${cssVal}`));
+    addLocator(getPriority("xpath", 9), "locator (CSS)", `css=${cssVal}`);
   }
 
   if (xpathData && xpathData.length > 0) {
     const xpathVal = xpathData[0][2];
-    list.push(getLocators(getPriority("xpath", 10), "locator (XPath)", `xpath=${xpathVal}`));
+    addLocator(getPriority("xpath", 10), "locator (XPath)", `xpath=${xpathVal}`);
   }
 
   // Sort by priority (lowest number first)
