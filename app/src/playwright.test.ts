@@ -93,6 +93,22 @@ describe("Playwright InjectedScript Integration", () => {
       expect(jsLocators).toContain("getByPlaceholder('you@company.com')");
     });
 
+    it("ignores raw non-XPath entries (like Unique ID) in xpathData and produces a valid XPath", () => {
+      document.body.innerHTML = `
+        <label for="fullName">Enter your full Name</label>
+        <input id="fullName" type="text" placeholder="Enter first & last name" />
+      `;
+      const input = document.getElementById("fullName")!;
+      const rows = buildPlaywrightLocators(
+        input,
+        [[1, "Unique ID", "fullName"]],
+        [[1, "Unique ID", "#fullName"]],
+      );
+      const xpathRow = rows.find((r) => r[1] === "locator (XPath)")!;
+      expect(xpathRow[2]).toBe("locator('//input[@id=\\'fullName\\']')");
+      expect(evaluatePlaywrightLocator(xpathRow[2], document)).toEqual([input]);
+    });
+
     it("handles exact disambiguation and nth indexing when multiple elements match", () => {
       document.body.innerHTML = `
         <div>
@@ -208,6 +224,30 @@ describe("Playwright InjectedScript Integration", () => {
           document,
         ),
       ).toEqual([frameBtn]);
+    });
+
+    it("evaluates XPath locators in Playwright format", () => {
+      document.body.innerHTML = `
+        <div>
+          <button id="first-btn">First</button>
+          <button id="second-btn" data-type="submit">Second</button>
+        </div>
+      `;
+      const firstBtn = document.getElementById("first-btn")!;
+      const secondBtn = document.getElementById("second-btn")!;
+
+      expect(evaluatePlaywrightLocator("locator('//button[@id=\\'first-btn\\']')", document)).toEqual([
+        firstBtn,
+      ]);
+      expect(
+        evaluatePlaywrightLocator("page.locator(\"//button[@data-type='submit']\")", document),
+      ).toEqual([secondBtn]);
+      expect(evaluatePlaywrightLocator("page.locator('xpath=(//button)[2]')", document)).toEqual([
+        secondBtn,
+      ]);
+      expect(evaluatePlaywrightLocator("page.locator('(//button)[2]')", document)).toEqual([
+        secondBtn,
+      ]);
     });
   });
 });

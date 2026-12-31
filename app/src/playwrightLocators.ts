@@ -309,8 +309,23 @@ export function buildPlaywrightLocators(
   }
 
   if (xpathData && xpathData.length > 0) {
-    const xpathVal = xpathData[0][2];
-    addLocator(getPriority("xpath", 10), "locator (XPath)", `xpath=${xpathVal}`);
+    const validXPaths = xpathData
+      .filter((entry) => {
+        const val = entry?.[2]?.trim();
+        return Boolean(val && (val.startsWith("/") || val.startsWith("(") || val.startsWith("..")));
+      })
+      .sort((a, b) => a[0] - b[0]);
+
+    let xpathVal = validXPaths[0]?.[2]?.trim();
+    if (!xpathVal && id) {
+      const tag = element.tagName.toLowerCase();
+      const quotedId = id.includes("'") ? `"${id}"` : `'${id}'`;
+      xpathVal = `//${tag}[@id=${quotedId}]`;
+    }
+
+    if (xpathVal) {
+      addLocator(getPriority("xpath", 10), "locator (XPath)", `xpath=${xpathVal}`);
+    }
   }
 
   // Sort by priority (lowest number first)
